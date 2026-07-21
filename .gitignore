@@ -1,0 +1,73 @@
+# ---------------------------------------------------------------------------
+# Environment / secrets (never commit real values; only *.example is tracked)
+# ---------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+apps/web/.env.local
+apps/web/.env*.local
+!apps/web/.env.local.example
+
+# ---------------------------------------------------------------------------
+# Python (apps/api, apps/worker, scripts)
+# ---------------------------------------------------------------------------
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---------------------------------------------------------------------------
+# Node / Next.js (apps/web)
+# ---------------------------------------------------------------------------
+node_modules/
+.next/
+out/
+.turbo/
+next-env.d.ts
+*.tsbuildinfo
+
+# ---------------------------------------------------------------------------
+# iOS / Xcode (apps/ios)
+# ---------------------------------------------------------------------------
+xcuserdata/
+*.xcuserstate
+DerivedData/
+build/
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# ---------------------------------------------------------------------------
+# Docker volumes / local data
+# ---------------------------------------------------------------------------
+postgres_data/
+pgdata/
+
+# ---------------------------------------------------------------------------
+# Logs / temp
+# ---------------------------------------------------------------------------
+*.log
+tmp/
+/tmp/
+
+# ---------------------------------------------------------------------------
+# OS / editor cruft
+# ---------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# NOTE: .claude/ is intentionally tracked. The multi-agent orchestration
+# (orchestrator, agents, memory) is part of how this project was built and is
+# meant to be public.
