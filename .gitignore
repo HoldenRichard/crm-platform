@@ -68,6 +68,5 @@ Thumbs.db
 .idea/
 .vscode/
 
-# NOTE: .claude/ is intentionally tracked. The multi-agent orchestration
-# (orchestrator, agents, memory) is part of how this project was built and is
-# meant to be public.
+# Local agent files
+.claude/

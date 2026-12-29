@@ -151,4 +151,4 @@ They cover the full lead flow, STOP, reply pauses, two senders running at once, 
 
 ## How it was built
 
-I built this with Claude Code, using a set of agents with separate jobs (backend, frontend, iOS and others). Their instructions and notes are in `.claude/`. The December 2026 fixes and tests were also written with Claude Code.
+I built this with Claude Code, using a set of agents with separate jobs (backend, frontend, iOS and others). The December 2026 fixes and tests were also written with Claude Code.
