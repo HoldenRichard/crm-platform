@@ -107,3 +107,19 @@ def test_follow_ups_resume_after_the_pause(world):
     world.due(lead, "FOLLOWUP_1_DUE")
     world.beat()
     assert len(world.phones.to(LEAD_PHONE)) == 2
+
+
+def test_each_text_from_a_lead_shows_once_on_the_lead_page(world):
+    biz = world.business()
+    lead = world.acked_lead(biz)
+    world.sign_in("owner-a")
+    world.text_in(biz, "yes please")
+    world.text_in(biz, "STOP")
+    world.run_queue()
+
+    messages = world.http.get(f"/crm/leads/{lead}/sms-thread").json()["messages"]
+    assert [m["body"] for m in messages if m["direction"] == "inbound"] == ["yes please", "STOP"]
+
+    labels = [t["label"] for t in world.http.get(f"/crm/leads/{lead}/timeline").json()["timeline"]]
+    assert labels.count("Lead replied") == 1
+    assert labels.count("Lead unsubscribed") == 1

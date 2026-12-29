@@ -395,7 +395,7 @@ def get_sms_thread(lead_id: str, user: dict = Depends(get_current_user)):
                 SELECT id, created_at, payload
                 FROM events
                 WHERE lead_id=%s
-                  AND event_type IN ('INBOUND_SMS_RECEIVED', 'LEAD_REPLIED', 'LEAD_UNSUBSCRIBED')
+                  AND event_type = 'INBOUND_SMS_RECEIVED'
                 ORDER BY id ASC
                 """,
                 (lid,),
@@ -710,7 +710,11 @@ def get_lead_timeline(lead_id: str, user: dict = Depends(get_current_user)):
             cur.execute(
                 """
                 SELECT id, event_type, created_at, payload
-                FROM events WHERE lead_id=%s ORDER BY id ASC
+                FROM events
+                WHERE lead_id=%s
+                  -- each incoming text also saves LEAD_REPLIED or LEAD_UNSUBSCRIBED
+                  AND event_type <> 'INBOUND_SMS_RECEIVED'
+                ORDER BY id ASC
                 """,
                 (lid,),
             )
@@ -743,7 +747,6 @@ def get_lead_timeline(lead_id: str, user: dict = Depends(get_current_user)):
         "FOLLOWUP_3_SENT": "Follow-up 3 sent",
         "REVIEW_SENT": "Review request sent",
         "JOB_COMPLETED": "Job marked complete",
-        "INBOUND_SMS_RECEIVED": "Lead replied",
         "LEAD_REPLIED": "Lead replied",
         "LEAD_UNSUBSCRIBED": "Lead unsubscribed",
         "SMS_FAILED": "SMS send failed",
