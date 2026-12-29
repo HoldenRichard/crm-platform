@@ -92,7 +92,7 @@ export default function SetupPage() {
         <div>
           <h1 className="text-[20px] font-semibold text-white">Setup Guide</h1>
           <p className="text-[13px] text-white/40 mt-0.5">
-            Configure Twilio to work with sms-enforcer
+            Configure Twilio to work with CRM Platform
           </p>
         </div>
       </div>
@@ -141,7 +141,7 @@ export default function SetupPage() {
             </a>
             , go to <strong className="text-white/70">Phone Numbers → Manage → Buy a number</strong>,
             and purchase a number with SMS and Voice capabilities. Note the number — you&apos;ll need
-            it when creating a business in sms-enforcer.
+            it when creating a business in CRM Platform.
           </p>
         </StepCard>
 

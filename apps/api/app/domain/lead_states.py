@@ -11,6 +11,9 @@ class LeadState(str, Enum):
     REVIEW_REQUESTED = "REVIEW_REQUESTED"
     DONE = "DONE"
 
+# The owner moved the lead by hand, e.g. STATE_SET_COMPLETED.
+STATE_SET_PREFIX = "STATE_SET_"
+
 @dataclass(frozen=True)
 class Event:
     id: int
@@ -32,6 +35,8 @@ def reduce_state(events: Iterable[Event]) -> LeadState:
             state = LeadState.REVIEW_REQUESTED
         elif e.type == "DONE":
             state = LeadState.DONE
+        elif e.type.startswith(STATE_SET_PREFIX):
+            state = LeadState(e.type.removeprefix(STATE_SET_PREFIX))
 
     if state == LeadState.REVIEW_REQUESTED:
         return LeadState.DONE

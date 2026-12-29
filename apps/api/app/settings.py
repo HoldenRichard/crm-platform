@@ -18,7 +18,7 @@ class Settings:
 
     kinde_issuer_url: str = os.getenv("KINDE_ISSUER_URL", "").strip()
     # Set to your API's audience string in Kinde (e.g. your API URL).
-    # Leave empty to skip audience validation (not recommended for production).
+    # Required for real texting. Only stub mode may leave it empty, which skips the check.
     kinde_audience: str = os.getenv("KINDE_AUDIENCE", "").strip()
 
     allowed_origins: list = None  # type: ignore
@@ -34,6 +34,8 @@ _missing = [
     name for name, val in [
         ("DATABASE_URL", settings.database_url),
         ("KINDE_ISSUER_URL", settings.kinde_issuer_url),
+        # Without it, a token issued for any other app under the same Kinde account is accepted.
+        ("KINDE_AUDIENCE", settings.kinde_audience or settings.sms_provider.lower() == "stub"),
     ]
     if not val
 ]

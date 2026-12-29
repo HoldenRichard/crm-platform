@@ -36,7 +36,7 @@ export function Sidebar() {
             <Zap className="w-3 h-3 text-[#5E6AD2]" />
           </div>
           <span className="text-[13px] font-medium text-white/80 tracking-tight">
-            sms<span className="text-[#5E6AD2]">-enforcer</span>
+            CRM <span className="text-[#5E6AD2]">Platform</span>
           </span>
         </Link>
       </div>

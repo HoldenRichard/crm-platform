@@ -1,7 +1,7 @@
-# SMS Enforcer Demo Runbook (MVP)
+# CRM Platform Demo Runbook
 
 ## 0) Start infra
-docker compose up -d
+docker compose up -d db redis
 
 ## 1) Apply migrations
 PYTHONPATH=apps/api python3 scripts/migrate.py
@@ -13,7 +13,7 @@ SMS_PROVIDER=stub
 PYTHONPATH=apps/api uvicorn app.main:app --reload --port 8000
 
 ## 4) Run worker (required for enforcement + escalation + outbox send)
-PYTHONPATH=apps/api python3 apps/worker/worker.py
+PYTHONPATH=.:apps/api python3 apps/worker/worker.py
 
 ## 5) Kickstart ops heartbeat (required for periodic enforcement + escalation)
 PYTHONPATH=apps/api python3 scripts/schedule_jobs.py

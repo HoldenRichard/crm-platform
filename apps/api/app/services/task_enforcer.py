@@ -7,10 +7,8 @@ import psycopg
 
 from app.domain.obligations import obligations_for_event
 
-SATISFY_MAP = {
-    "ACK_SENT": "ACK_DUE",
-    "REVIEW_SENT": "REVIEW_DUE",
-}
+# A sent text closes the task it was sent for: purpose FOLLOWUP_2 closes FOLLOWUP_2_DUE.
+SATISFYING_EVENTS = {"ACK_SENT", "FOLLOWUP_SENT", "REVIEW_SENT"}
 
 SOURCE_LABELS: dict[str, str] = {
     "missed_call": "missed call",
@@ -24,11 +22,19 @@ class TaskEnforcer:
     def __init__(self, conn: psycopg.Connection):
         self.conn = conn
 
-    def on_event(self, business_id: UUID, lead_id: UUID, event_id: int, event_type: str, now: datetime) -> None:
+    def on_event(
+        self,
+        business_id: UUID,
+        lead_id: UUID,
+        event_id: int,
+        event_type: str,
+        payload: dict,
+        now: datetime,
+    ) -> None:
         now = now.astimezone(timezone.utc)
 
-        if event_type in ("ACK_SENT", "REVIEW_SENT"):
-            self._satisfy_open_tasks(business_id, lead_id, SATISFY_MAP[event_type], event_id)
+        if event_type in SATISFYING_EVENTS:
+            self._satisfy_open_tasks(business_id, lead_id, f"{payload['purpose']}_DUE", event_id)
 
         created_tasks = []
         for ob in obligations_for_event(event_type, now):
@@ -64,8 +70,16 @@ class TaskEnforcer:
         due_at,
         created_by_event_id: int,
     ) -> UUID:
+        """One open task per type and lead: a second missed call must not double the follow-ups."""
         task_id = uuid4()
         with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM tasks WHERE lead_id=%s AND task_type=%s AND status='OPEN' LIMIT 1",
+                (lead_id, task_type),
+            )
+            row = cur.fetchone()
+            if row:
+                return row[0]
             cur.execute(
                 """
                 INSERT INTO tasks (id, business_id, lead_id, task_type, due_at, status, created_by_event_id)
@@ -148,7 +162,7 @@ class TaskEnforcer:
                 WHERE business_id=%s
                   AND lead_id=%s
                   AND task_type=%s
-                  AND status='OPEN'
+                  AND status IN ('OPEN', 'OVERDUE')
                 """,
                 (satisfied_by_event_id, business_id, lead_id, task_type),
             )

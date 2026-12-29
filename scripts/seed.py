@@ -2,14 +2,12 @@
 Seed script — populates one demo business + 10 leads across all states.
 
 Usage:
-  cd /path/to/sms-enforcer
   PYTHONPATH=apps/api python scripts/seed.py
 """
 
 from __future__ import annotations
 
 import os
-import sys
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 

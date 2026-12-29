@@ -58,8 +58,7 @@ async def get_current_user(
             token,
             key,
             algorithms=["RS256"],
-            # Audience: Kinde tokens use the API URL as audience — set KINDE_AUDIENCE in env
-            # or leave as None to accept any audience from this issuer.
+            # KINDE_AUDIENCE can only be empty in stub mode: settings.py refuses to start otherwise.
             audience=settings.kinde_audience or None,
             options={"verify_aud": settings.kinde_audience != ""},
         )

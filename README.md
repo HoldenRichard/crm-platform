@@ -1,201 +1,154 @@
-# sms-enforcer
+# CRM Platform
 
-An event-sourced, SMS-only lead-response system for local home-service businesses (plumbers, electricians, HVAC, and similar). When a lead comes in from a missed call, a web form, or a text, the platform acknowledges the lead within seconds, drives a business-hours-aware follow-up sequence, and escalates to the owner over SMS if an obligation is ever missed. The owner runs the whole thing by texting back short commands. No app to open, no dashboard required to operate.
+A texting CRM for home-service businesses such as plumbers, electricians and HVAC companies. When a lead calls, texts or fills out a web form, the platform texts them back, sends follow-ups during business hours, and alerts the owner by text when something is overdue. The owner manages leads from a web dashboard.
 
-> Provenance: originally built in March 2026. This public repository is a fresh, cleaned version of that project, re-published from a single clean commit with dependencies, build output, and all local configuration removed (every credential is read from environment variables). The code is the original work.
+I built it in March 2026. In December 2026 I fixed bugs in the follow-up, opt-out and sending code and added the tests and CI. It is not running in production.
 
-## What it is and why
+![Leads dashboard: a board of leads by state with totals at the top](docs/leads-dashboard.png)
 
-Home-service owners lose real revenue to slow lead response. They are on a roof or under a sink, not watching a CRM. sms-enforcer treats "respond to this lead" as a first-class, tracked obligation rather than a reminder that is easy to ignore. Every obligation is created from an event, has a deadline, and is enforced by a background engine that will not let it silently expire. If work does not happen, the system escalates through a three-step ladder and, as a last resort, forces a decision from the owner.
+![One lead's texts, paused follow-ups and activity timeline](docs/lead-timeline.png)
 
-The design goal was correctness under real-world messiness: duplicate webhooks, retries, workers dying mid-batch, and messages arriving outside business hours. The core is an append-only event log with derived projections, idempotency keys on every write, and an outbox pattern for outbound SMS so that "we recorded it" and "we sent it" can never drift apart.
+Both screenshots show made-up demo data. No real texts were sent.
 
-## Architecture
+## How it works
 
-The system is event-sourced. Postgres is the source of truth.
-
-**Append-only events + projections.** Every state change is an immutable row in `events`. Lead state is never mutated in place. Instead events are reduced deterministically into a derived `lead_projection` row (the state machine runs NEW to ACKED to FOLLOWUP_PENDING to COMPLETED to DONE). Projection updates are idempotent: each projection tracks `last_event_id`, and per-lead processing is serialized with a Postgres advisory lock so at-least-once delivery from the queue is safe.
-
-**Idempotency keys everywhere.** The `events` table has a `UNIQUE (business_id, idempotency_key)` constraint and every insert is `ON CONFLICT DO NOTHING`. The same is true for the SMS outbox. A webhook that fires twice, a job that retries, or a batch that partially fails all converge to the same state instead of double-sending texts or double-booking obligations.
-
-**Task and obligation enforcement engine.** Events generate obligations (tasks) with concrete deadlines:
-- `LEAD_INGESTED` creates an `ACK_DUE` task due in 60 seconds.
-- `ACK_SENT` creates three follow-up tasks: `FOLLOWUP_1_DUE` at +15 minutes, `FOLLOWUP_2_DUE` at +4 hours, `FOLLOWUP_3_DUE` at +24 hours.
-- `JOB_COMPLETED` creates a `REVIEW_DUE` task at +10 minutes.
-
-Tasks move OPEN to SATISFIED when the matching action happens, or OPEN to OVERDUE when the deadline passes. Satisfaction is driven by events (for example `ACK_SENT` satisfies `ACK_DUE`), so the engine and the log always agree.
-
-**Monotonic three-level escalation ladder (1h / 24h / 72h).** When a task goes overdue, the owner is alerted immediately at level 1. If the obligation is still overdue 24 hours later it escalates to level 2, and at 72 hours to level 3 (final). Each task carries a monotonic `alerted_level` (0 to 3); the scanner advances at most one level per run and never re-alerts a level it has already sent. The alert copy is deterministic and action-forcing, and it includes the task reference the owner replies with.
-
-**SMS outbox pattern.** Outbound messages are never sent inline. They are written to an `sms_outbox` table (status PENDING) inside the same transaction as the event that requested them. A Redis/RQ worker flushes the outbox, calls the SMS provider, marks rows SENT or FAILED, and appends a `*_SENT` (or `SMS_FAILED`) event. Rows are claimed with `FOR UPDATE SKIP LOCKED` so multiple workers can drain the queue without collisions.
-
-**Self-rescheduling heartbeat.** Rather than depend on a scheduler add-on, a single `ops_heartbeat_job` runs the enforcement clock. It acquires a short Redis lock (so only one runs at a time), executes the three sub-jobs (create due messages, scan and escalate overdue tasks, flush the outbox), and then re-enqueues itself 15 seconds later with `enqueue_in`. One failing sub-job is logged and does not stall the others.
-
-**Business-hours and timezone-aware scheduling.** Each business has its own IANA timezone. Follow-ups and review requests only send inside local business hours (08:00 to 18:00). If a task comes due outside that window, the engine reschedules it to the next open time instead of stalling it forever or sending a text at 2 a.m. Acknowledgements are the deliberate exception: the immediate ACK is sent 24/7 so a new lead always gets a fast reply.
-
-**Twilio signature verification.** Inbound webhooks (SMS, call status, TwiML) verify the `X-Twilio-Signature` header. The canonical URL is reconstructed from `APP_BASE_URL` plus the request path rather than trusting the proxied request URL, which is important behind reverse proxies where the internal URL differs from the public HTTPS URL. Verification is skipped only when `SMS_PROVIDER=stub` for local development.
-
-**Rate limiting, CORS, and security headers.** Public endpoints are rate limited with slowapi (for example the web-form intake at 10/minute). A middleware sets `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and a Content-Security-Policy, and CORS is restricted to an explicit origin allowlist.
-
-**STOP / unsubscribe handling.** Inbound texts matching STOP keywords (stop, unsubscribe, cancel, end, quit) append a `LEAD_UNSUBSCRIBED` event and set a sticky `unsubscribed` flag on the projection. Once unsubscribed, a lead stays unsubscribed, escalation is suppressed, and operator actions are disabled for that lead.
-
-### Diagram
+1. A missed call, text or web form creates a lead and a task to text them back. The first text is due after 60 seconds and goes out at any hour.
+2. Once it is sent, three follow-ups are scheduled: 15 minutes, 4 hours and 24 hours later. They only go out from 8:00 to 18:00 in the business's own timezone, and at least 3 hours apart.
+3. If the lead replies, follow-ups pause for 48 hours. If they text STOP, all texts to them end.
+4. When the owner marks the job complete, the remaining follow-ups are cancelled and a review request is scheduled for 10 minutes later.
+5. If a task passes its deadline, the owner gets a text right away, another after 24 hours, and a last one after 72 hours.
 
 ```mermaid
 flowchart TD
-    subgraph Intake
-      A[Missed call / Web form / Inbound SMS]
-    end
-    A -->|Twilio + signature check| B[FastAPI webhooks]
-    B -->|append LEAD_INGESTED| E[(events - append only)]
-    B -->|enqueue| Q[Redis / RQ]
+    IN[Missed call / text / web form] --> API[FastAPI webhooks]
+    API -->|save event| E[(events)]
+    API -->|queue job| Q[Redis / RQ]
+    Q --> W[Worker]
+    W -->|read events| E
+    W -->|update lead state| P[(lead_projection)]
+    W -->|create tasks| T[(tasks)]
 
-    Q --> W[Worker: process_lead]
-    W -->|reduce events| P[(lead_projection)]
-    W -->|create obligations| T[(tasks)]
+    H[Heartbeat, every 15s] --> S1[1. Queue texts that are due]
+    S1 --> S2[2. Send queued texts]
+    S2 --> S3[3. Process new events]
+    S3 --> S4[4. Alert the owner about overdue tasks]
+    S1 --> O[(sms_outbox)]
+    S4 --> O
+    O --> S2
+    S2 --> TW[Twilio]
+    S2 -->|save sent event| E
 
-    H[ops_heartbeat every 15s] --> TICK[enforcement tick]
-    H --> SCAN[scan overdue + escalate]
-    H --> FLUSH[flush outbox]
-
-    TICK -->|queue ACK / follow-up / review| O[(sms_outbox - PENDING)]
-    SCAN -->|L1 now / L2 24h / L3 72h| O
-    FLUSH -->|send via Twilio| TW[Twilio]
-    FLUSH -->|append *_SENT| E
-
-    TW -->|owner replies DONE / SNOOZE| B
-    B -->|resolve / reopen task| T
-
-    WEB[Next.js dashboard] -->|Kinde-authed proxy| API[FastAPI CRM API]
-    IOS[SwiftUI app] -->|Bearer JWT| API
-    API --> P
-    API --> T
+    WEB[Next.js dashboard] -->|proxy adds the sign-in token| CRM[FastAPI CRM routes]
+    IOS[SwiftUI app] --> CRM
+    CRM --> P
 ```
 
-Enforcement lifecycle for a single lead:
+## Design
 
-```
-LEAD_INGESTED
-   -> ACK_DUE (60s)  --ACK_SENT-->  SATISFIED
-        -> FOLLOWUP_1_DUE (+15m)   (business hours)
-        -> FOLLOWUP_2_DUE (+4h)    (business hours)
-        -> FOLLOWUP_3_DUE (+24h)   (business hours)
+**Event sourcing.** Postgres is the source of truth. Changes to a lead are saved as rows in an append-only `events` table, and the lead's current state is worked out from them: NEW, ACKED, FOLLOWUP_PENDING, COMPLETED, DONE. A Postgres advisory lock makes sure only one worker processes a lead at a time.
 
-any task past due -> OVERDUE
-   -> owner alert L1 (now)
-   -> owner alert L2 (+24h overdue)
-   -> owner alert L3 (+72h overdue, final)
+**Outbox and idempotency keys.** Automated texts are first saved to an `sms_outbox` table in the same transaction as the event that asked for them, then sent by the worker. Every event and every outbound text has a unique key per business, so a webhook that arrives twice or a job that runs again doesn't queue the same text twice.
 
-owner texts:  DONE <ref>    -> task RESOLVED
-              SNOOZE <ref>  -> task reopened 24h, escalation reset
+**Sending.** Each text is locked while it is being sent, so two workers don't send the same one. A failed text is retried after 1, 4, 16 and 64 minutes, then left as failed. Delivery is at least once, not exactly once: if the worker crashes after Twilio accepts a text but before that is saved, the text can go out again.
 
-JOB_COMPLETED -> REVIEW_DUE (+10m) --REVIEW_SENT--> SATISFIED
-```
+**Heartbeat.** One job runs every 15 seconds and schedules its next run before doing any work, so an error in one run doesn't stop the clock.
 
-## The three apps
+**STOP.** A text that says exactly `stop`, `unsubscribe`, `cancel`, `end` or `quit`, in any case, opts that person out of every text from that business. That covers texts already queued, manual texts from the dashboard, and any other lead with the same phone number. Other wording, such as "please stop", counts as a normal reply. There is no way to opt back in yet.
 
-**`apps/api` (FastAPI).** The backend and system of record. Layered into `domain/` (pure rules: obligations, business hours, the lead state machine), `services/` (event store, event processor/projection builder, task enforcer, enforcement engine, outbox sender, messaging), `routes/` (Twilio webhooks, the CRM API consumed by the web and iOS clients, an admin action, and an operator failures view), and `db/` with eight SQL migrations applied by a small runner. Uses psycopg 3 with a connection pool and Kinde JWT auth (RS256, JWKS cache, issuer and audience checks) with per-business ownership enforcement.
+**Access.** Each business belongs to one signed-in user. The API checks the Kinde token's signature, issuer, expiry and audience, then checks ownership on every route that names a business, lead or task. It won't start with real texting on unless an audience is set.
 
-**`apps/worker` (Redis / RQ).** The enforcement runtime. Hosts the per-lead projection job, the enforcement tick, the overdue scan and escalation job, the outbox sender, and the self-rescheduling `ops_heartbeat_job` that ties them together on a 15-second cadence.
+**Webhooks.** Calls and texts from Twilio are checked against the `X-Twilio-Signature` header. The check is only skipped when `SMS_PROVIDER=stub`. The public web form is limited to 10 requests a minute.
 
-**`apps/web` (Next.js 14, TypeScript).** The owner dashboard, App Router with Tailwind and shadcn-style UI. Includes a Kanban board of leads by state with client-side filtering, a metrics bar (total leads, overdue tasks, SMS sent today, counts by state), a lead detail view with the full SMS thread and manual send, notes, and a "mark job complete" action, and a failures view that surfaces overdue obligations with their escalation level. All browser calls go through a server-side proxy route that injects the Kinde access token, so the browser never holds API credentials directly.
+## Owner texts
 
-**`apps/ios` (SwiftUI).** A native client for owners on the go. Networking is an `actor`-isolated `APIClient` with typed errors and automatic 401 refresh-and-retry. Auth is OAuth2 with PKCE via `ASWebAuthenticationSession`, and tokens are stored in the Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`). Uses the modern `@Observable` model layer with view models for the business list, lead list, and lead detail.
+Overdue alerts end with a short reference, and the owner can reply:
 
-## Owner experience (SMS control plane)
+- `DONE a1b2c3d4` closes that task.
+- `SNOOZE a1b2c3d4` reopens that task for 24 hours and restarts its alerts.
 
-The owner never has to log in to operate the system. When an obligation goes overdue, they get an SMS that ends with a short reference (the first 8 characters of the task id). They reply with one of two commands:
+These act on the one task, not the whole lead. Marking a job complete happens in the dashboard or the iOS app.
 
-- `DONE <ref>` marks the obligation resolved. Example: `DONE a1b2c3d4`.
-- `SNOOZE <ref>` reopens the task for 24 hours and resets its escalation level.
+## The apps
 
-Unrecognized owner texts get a deterministic usage hint. Every owner command is recorded as an event (`OWNER_COMMAND_RECEIVED`, then `TASK_RESOLVED` or `TASK_SNOOZED`), so the control plane is fully auditable.
-
-## Tech stack
-
-| Layer | Technology |
+| Folder | What it is |
 |---|---|
-| API | Python 3.12, FastAPI, psycopg 3 (+ pool), slowapi |
-| Data | PostgreSQL (append-only events + projections), 8 SQL migrations |
-| Queue / workers | Redis, RQ, self-rescheduling heartbeat |
-| SMS / voice | Twilio (with a stub provider for local dev) |
-| Auth | Kinde (OAuth2 / OIDC, RS256 JWT verified against JWKS) |
-| Web | Next.js 14 (App Router), TypeScript, Tailwind CSS, Radix UI |
-| iOS | SwiftUI, async/await, actors, Keychain, ASWebAuthenticationSession |
-| Infra (local) | docker-compose (Postgres + Redis + web) |
+| `apps/api` | FastAPI and psycopg 3. Webhooks, CRM routes, business rules and SQL migrations |
+| `apps/worker` | RQ worker: lead processing, the heartbeat, sending and overdue alerts |
+| `apps/web` | Next.js 14, TypeScript and Tailwind. A board of leads by state with a filter, each lead's texts, notes and activity, manual texting, and a list of overdue tasks |
+| `apps/ios` | SwiftUI app for the same API, with OAuth sign-in and tokens kept in the Keychain. Not covered by the tests or CI |
 
-## How it was built
+## Run it locally
 
-This project was built with a multi-agent AI workflow using Claude Code, and that workflow is kept in the repo on purpose (see `.claude/`). It reflects how I actually work, not a hidden detail.
+You need Docker, Python 3.12, Node 20 and a free [Kinde](https://kinde.com) account for sign-in. No Twilio account is needed: with `SMS_PROVIDER=stub`, texts are saved and marked as sent but never leave your machine.
 
-An **orchestrator** (`.claude/CLAUDE.md`) coordinates a roster of specialized sub-agents defined in `.claude/agents/`: a backend agent, a frontend agent, an iOS agent, an escalation "power coder" for hard architectural or security calls, and several MCP-backed helpers (Postgres, GitHub, Playwright, Context7, filesystem, and design tools). Explicit routing rules decide which agent handles a given piece of work, and an escalation path moves genuinely hard problems up to a stronger model only when needed.
+**On Windows**, the worker needs Linux because RQ uses `fork`. Install Docker Desktop and Ubuntu on WSL 2 (`wsl --install`). Run steps 1 and 6 and every `docker` command in PowerShell, and the rest in the Ubuntu terminal, from the same folder. `C:\code\crm` is `/mnt/c/code/crm` in Ubuntu. If `python3 -m venv` fails there, run `sudo apt install python3-venv`.
 
-Each agent keeps its own durable notes in `.claude/memory/`, and the orchestrator maintains a running project memory of decisions, patterns, and what was already fixed. That memory is why later sessions did not re-litigate settled choices (for example, that all browser API calls route through the Kinde-authenticated Next.js proxy, or that escalation levels are derived from task state rather than a separate field).
-
-Treating agents as a team with clear responsibilities, shared memory, and a defined escalation ladder is the same discipline this product applies to lead response: make the work explicit, track it, and escalate deliberately.
-
-## Local setup
-
-Prerequisites: Docker, Python 3.12, and Node 18+ (for the web app).
-
-1. **Start infrastructure** (Postgres and Redis, plus the web container if you want it):
+1. Start Postgres and Redis, and create the two settings files. In PowerShell, `cp` works too.
    ```bash
    docker compose up -d db redis
-   ```
-
-2. **Configure environment.** Copy the example files and fill in placeholders as needed. For a local demo you can leave `SMS_PROVIDER=stub`, which fakes sends and requires no Twilio account.
-   ```bash
    cp .env.example .env
    cp apps/web/.env.local.example apps/web/.env.local
    ```
 
-3. **Apply migrations** (idempotent; tracked in a `schema_migrations` table):
+2. In Kinde, add a back-end web application. Set its callback URL to `http://localhost:3000/api/auth/kinde_callback` and its logout redirect URL to `http://localhost:3000`. Put its domain in `KINDE_ISSUER_URL` in both files, and its client ID and secret in `apps/web/.env.local`.
+
+3. Install the Python packages, create the tables and add demo data (one business and ten made-up leads).
    ```bash
-   PYTHONPATH=apps/api python scripts/migrate.py
+   python3 -m venv ~/.venvs/crm
+   source ~/.venvs/crm/bin/activate
+   pip install -e ".[dev]"
+   export PYTHONPATH=.:apps/api
+   python scripts/migrate.py
+   python scripts/seed.py
    ```
 
-4. **(Optional) Seed demo data** (one business and ten leads across all states, using fictional 555 numbers):
+4. Start the API.
    ```bash
-   PYTHONPATH=apps/api python scripts/seed.py
+   uvicorn app.main:app --reload --port 8000
    ```
 
-5. **Run the API:**
+5. In a second terminal, start the heartbeat and the worker.
    ```bash
-   PYTHONPATH=apps/api uvicorn app.main:app --reload --port 8000
+   source ~/.venvs/crm/bin/activate
+   export PYTHONPATH=.:apps/api
+   python scripts/schedule_jobs.py
+   python apps/worker/worker.py
    ```
 
-6. **Run the worker** (required for enforcement, escalation, and outbox sending), in a separate terminal:
+6. In a third terminal, start the dashboard and open http://localhost:3000.
    ```bash
-   PYTHONPATH=apps/api python apps/worker/worker.py
+   cd apps/web
+   npm ci
+   npm run dev
    ```
 
-7. **Kickstart the enforcement heartbeat** (enqueues the self-rescheduling clock once):
+7. The demo business has no owner yet. After signing in, open http://localhost:3000/api/user, copy your `id`, and run this with it:
    ```bash
-   PYTHONPATH=apps/api python scripts/schedule_jobs.py
+   docker compose exec db psql -U postgres -d sms_enforcer -c "UPDATE businesses SET kinde_user_id = 'YOUR_ID'"
    ```
 
-8. **Run the web dashboard:**
-   ```bash
-   cd apps/web && npm install && npm run dev
-   ```
+To send in a test lead, use the business ID from the dashboard's address bar. On Windows, run it in the Ubuntu terminal.
 
-`scripts/RUNBOOK_COMMANDS_DEMO.md` has a fuller end-to-end walkthrough, including SQL to inspect the escalation ladder and the owner acknowledgement flow.
-
-## Repository layout
-
+```bash
+curl -X POST http://localhost:8000/webhooks/webform/BUSINESS_ID \
+  -H "Content-Type: application/json" \
+  -d '{"phone": "+15551001099", "name": "Test Lead", "submission_id": "test-1"}'
 ```
-apps/
-  api/        FastAPI service: domain/, services/, routes/, db/migrations/
-  worker/     RQ worker + enforcement heartbeat jobs
-  web/        Next.js 14 owner dashboard (TypeScript, Tailwind)
-  ios/        SwiftUI client (actor networking, Keychain, OAuth2 PKCE)
-scripts/      migrations runner, seed data, demo runbook, RQ helpers
-.claude/      multi-agent orchestration: orchestrator, agents, memory
-docker-compose.yml
+
+[`scripts/RUNBOOK_COMMANDS_DEMO.md`](scripts/RUNBOOK_COMMANDS_DEMO.md) has SQL for looking at overdue tasks, alerts and owner commands.
+
+## Tests
+
+The tests use a real Postgres and Redis. Only the text provider and the sign-in are faked. They empty the database they run on, so they refuse any database whose name doesn't end in `_test`.
+
+```bash
+docker compose exec db createdb -U postgres sms_enforcer_test
+pytest
+ruff check .
 ```
 
-## Notes and status
+They cover the full lead flow, STOP, reply pauses, two senders running at once, failed sends, retries, token checks, and one owner trying to open another owner's data on every route. GitHub Actions runs them on each pull request, along with the dashboard's production build.
 
-- This is a v1 focused on the enforcement core and the operator surfaces. It is not a production deployment.
-- Postgres is the single source of truth. Outbound SMS uses the outbox table, and workers send and then emit events, so recorded state and delivered state stay consistent.
-- No secrets are committed. All credentials come from environment variables; the example files contain placeholders only.
+## How it was built
+
+I built this with Claude Code, using a set of agents with separate jobs (backend, frontend, iOS and others). Their instructions and notes are in `.claude/`. The December 2026 fixes and tests were also written with Claude Code.

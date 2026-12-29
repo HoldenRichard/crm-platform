@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 import psycopg
 
+from app.domain.business_hours import within_business_hours
 from app.integrations.twilio_sms import TwilioSmsProvider
 from app.services.event_store import EventStore
-from app.settings import settings
+from app.services.messaging import has_opted_out
 
 # Explicit mapping from outbox `purpose` value to the event_type suffix used when
 # recording a *_SENT event.  Any purpose not listed here is passed through as-is
@@ -27,188 +28,153 @@ _PURPOSE_TO_EVENT_TYPE: dict[str, str] = {
     "FOLLOWUP_10": "FOLLOWUP",
 }
 
+# Waits after a failed try: 1, 4, 16, then 64 minutes. After the last try the text stays FAILED.
+MAX_ATTEMPTS = 5
+
 
 class OutboxSender:
+    """
+    Sends queued texts, one per transaction, so a row stays locked until its result is saved.
+
+    Delivery is at least once, not exactly once: if the process dies after the provider
+    accepts a text but before that is saved, the text is sent again.
+    """
+
     def __init__(self, conn: psycopg.Connection):
         self.conn = conn
         self.provider = TwilioSmsProvider()
 
     def send_one(self, outbox_id: UUID) -> bool:
-        """Send a single specific outbox message by its row ID.
+        """Send one text now, even if it failed before. False if it was already sent or is being sent."""
+        return self._send_next("id = %s AND status IN ('PENDING', 'FAILED')", (outbox_id,)) is not None
 
-        Returns True if the message was dispatched (or was already SENT),
-        False if the row was not found.  This is the preferred path for
-        manual SMS sends where the caller already holds the outbox_id,
-        because it avoids the race condition in send_batch() where the
-        oldest PENDING message might be picked up rather than the one
-        just inserted.
-        """
-        with self.conn.cursor() as cur:
-            cur.execute(
+    def send_batch(self, limit: int = 25) -> int:
+        """Send up to `limit` waiting texts. Returns how many the provider accepted."""
+        sent_count = 0
+        for _ in range(limit):
+            status = self._send_next(
                 """
-                SELECT id, business_id, lead_id, to_phone, body, purpose
-                FROM sms_outbox
-                WHERE id = %s
-                  AND status IN ('PENDING', 'FAILED')
-                FOR UPDATE SKIP LOCKED
+                status IN ('PENDING', 'FAILED') AND attempts < %s
+                AND (next_attempt_at IS NULL OR next_attempt_at <= now())
                 """,
-                (outbox_id,),
+                (MAX_ATTEMPTS,),
             )
-            row = cur.fetchone()
+            if status is None:
+                break
+            sent_count += status == "SENT"
+        return sent_count
 
+    def _send_next(self, where: str, params: tuple) -> str | None:
+        """Lock and handle the oldest matching text. Returns its new status, or None if there is none."""
+        row = self.conn.execute(
+            f"""
+            SELECT o.id, o.business_id, o.lead_id, o.to_phone, o.body, o.purpose, b.sms_number,
+                   b.timezone, p.paused_until, p.state,
+                   EXISTS (
+                     SELECT 1 FROM events e
+                     WHERE e.lead_id = o.lead_id
+                       AND e.id > COALESCE(p.last_event_id, 0)
+                       AND (e.event_type IN ('LEAD_REPLIED', 'JOB_COMPLETED')
+                            OR starts_with(e.event_type, 'STATE_SET_'))
+                   )
+            FROM sms_outbox o
+            JOIN businesses b ON b.id = o.business_id
+            LEFT JOIN lead_projection p ON p.lead_id = o.lead_id
+            WHERE o.id = (
+              SELECT id FROM sms_outbox
+              WHERE {where}
+              ORDER BY created_at ASC
+              LIMIT 1
+              FOR UPDATE SKIP LOCKED
+            )
+            """,
+            params,
+        ).fetchone()
         if not row:
-            return False
+            self.conn.commit()
+            return None
+        outbox_id, business_id, lead_id, to_phone, body, purpose, from_phone, tz, paused_until, state, unseen = row
 
-        row_id = UUID(str(row[0]))
-        business_id = UUID(str(row[1]))
-        lead_id = UUID(str(row[2])) if row[2] else None
-        to_phone = row[3]
-        body = row[4]
-        purpose = row[5]
+        if has_opted_out(self.conn, business_id, to_phone):
+            return self._cancel(outbox_id, "recipient replied STOP")
 
-        with self.conn.cursor() as cur:
-            cur.execute("SELECT sms_number FROM businesses WHERE id=%s", (business_id,))
-            biz_row = cur.fetchone()
-        from_phone = biz_row[0] if biz_row else settings.twilio_from_number
+        # A retry can come hours after the text was queued, so check again that it may still go.
+        is_followup = purpose.startswith("FOLLOWUP_")
+        if is_followup and state in ("COMPLETED", "DONE"):
+            return self._cancel(outbox_id, "job completed")
+        if is_followup or purpose == "REVIEW":
+            now = datetime.now(timezone.utc)
+            hold_until = within_business_hours(now, tz).next_send_at_utc
+            if is_followup and paused_until and now < paused_until:
+                hold_until = paused_until
+            if is_followup and unseen:
+                # A reply or completed job is not in the projection yet, so wait for it to get there.
+                hold_until = now + timedelta(minutes=1)
+            if hold_until:
+                self.conn.execute("UPDATE sms_outbox SET next_attempt_at=%s WHERE id=%s", (hold_until, outbox_id))
+                self.conn.commit()
+                return "HELD"
 
-        store = EventStore(self.conn)
-
+        # Only the provider call belongs in this try: a database error is not a failed text.
         try:
             res = self.provider.send_sms(to_phone=to_phone, from_phone=from_phone, body=body)
-            with self.conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE sms_outbox
-                    SET status='SENT', provider_msg_id=%s, sent_at=now(), last_error=NULL
-                    WHERE id=%s
-                    """,
-                    (res.provider_msg_id, row_id),
-                )
+        except Exception as e:
+            self._record_failure(outbox_id, business_id, lead_id, to_phone, purpose, str(e))
+            return "FAILED"
 
+        try:
+            self._mark_sent(outbox_id, res.provider_msg_id)
             if lead_id:
                 event_prefix = _PURPOSE_TO_EVENT_TYPE.get(purpose, purpose)
-                store.append_event(
+                EventStore(self.conn).append_event(
                     business_id=business_id,
                     lead_id=lead_id,
                     event_type=f"{event_prefix}_SENT",
-                    idempotency_key=f"sms_sent:{row_id}",
+                    idempotency_key=f"sms_sent:{outbox_id}",
                     payload={"purpose": purpose, "to": to_phone, "provider_msg_id": res.provider_msg_id},
                 )
-
             self.conn.commit()
-
-        except Exception as e:
-            with self.conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE sms_outbox
-                    SET status='FAILED', last_error=%s
-                    WHERE id=%s
-                    """,
-                    (str(e), row_id),
-                )
-
-            if lead_id:
-                store.append_event(
-                    business_id=business_id,
-                    lead_id=lead_id,
-                    event_type="SMS_FAILED",
-                    idempotency_key=f"sms_failed:{row_id}",
-                    payload={"purpose": purpose, "to": to_phone, "error": str(e)},
-                )
-
+        except Exception:
+            # The text is out. Save at least that, so it is not sent again, then report the error.
+            self.conn.rollback()
+            self._mark_sent(outbox_id, res.provider_msg_id)
             self.conn.commit()
+            raise
+        return "SENT"
 
-        return True
+    def _cancel(self, outbox_id: UUID, reason: str) -> str:
+        self.conn.execute(
+            "UPDATE sms_outbox SET status='CANCELLED', last_error=%s WHERE id=%s", (reason, outbox_id)
+        )
+        self.conn.commit()
+        return "CANCELLED"
 
-    def send_batch(self, limit: int = 25) -> int:
-        now = datetime.now(timezone.utc)
-        sent_count = 0
+    def _mark_sent(self, outbox_id: UUID, provider_msg_id: str) -> None:
+        self.conn.execute(
+            """
+            UPDATE sms_outbox
+            SET status='SENT', provider_msg_id=%s, sent_at=now(), last_error=NULL, attempts=attempts + 1
+            WHERE id=%s
+            """,
+            (provider_msg_id, outbox_id),
+        )
 
-        with self.conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT id, business_id, lead_id, to_phone, body, purpose
-                FROM sms_outbox
-                WHERE status IN ('PENDING','FAILED')
-                ORDER BY created_at ASC
-                FOR UPDATE SKIP LOCKED
-                LIMIT %s
-                """,
-                (limit,),
+    def _record_failure(self, outbox_id, business_id, lead_id, to_phone, purpose, error: str) -> None:
+        self.conn.execute(
+            """
+            UPDATE sms_outbox
+            SET status='FAILED', last_error=%s, attempts=attempts + 1,
+                next_attempt_at=now() + interval '1 minute' * power(4, LEAST(attempts, 3))
+            WHERE id=%s
+            """,
+            (error, outbox_id),
+        )
+        if lead_id:
+            EventStore(self.conn).append_event(
+                business_id=business_id,
+                lead_id=lead_id,
+                event_type="SMS_FAILED",
+                idempotency_key=f"sms_failed:{outbox_id}",
+                payload={"purpose": purpose, "to": to_phone, "error": error},
             )
-            rows = cur.fetchall()
-
-        # Cache business sms_numbers for this batch
-        _biz_sms: dict[UUID, str] = {}
-
-        def _get_from_phone(biz_id: UUID) -> str:
-            if biz_id not in _biz_sms:
-                with self.conn.cursor() as cur:
-                    cur.execute("SELECT sms_number FROM businesses WHERE id=%s", (biz_id,))
-                    r = cur.fetchone()
-                _biz_sms[biz_id] = r[0] if r else settings.twilio_from_number
-            return _biz_sms[biz_id]
-
-        for row in rows:
-            outbox_id = UUID(str(row[0]))
-            business_id = UUID(str(row[1]))
-            lead_id = UUID(str(row[2])) if row[2] else None
-            to_phone = row[3]
-            body = row[4]
-            purpose = row[5]
-            from_phone = _get_from_phone(business_id)
-
-            store = EventStore(self.conn)
-
-            try:
-                res = self.provider.send_sms(to_phone=to_phone, from_phone=from_phone, body=body)
-                with self.conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        UPDATE sms_outbox
-                        SET status='SENT', provider_msg_id=%s, sent_at=now(), last_error=NULL
-                        WHERE id=%s
-                        """,
-                        (res.provider_msg_id, outbox_id),
-                    )
-
-                # Emit *_SENT event (idempotent per outbox id)
-                if lead_id:
-                    # Map purpose → canonical event prefix using the explicit dict;
-                    # fall back to the raw purpose string for any unlisted value.
-                    event_prefix = _PURPOSE_TO_EVENT_TYPE.get(purpose, purpose)
-                    store.append_event(
-                        business_id=business_id,
-                        lead_id=lead_id,
-                        event_type=f"{event_prefix}_SENT",
-                        idempotency_key=f"sms_sent:{outbox_id}",
-                        payload={"purpose": purpose, "to": to_phone, "provider_msg_id": res.provider_msg_id},
-                    )
-
-                self.conn.commit()
-                sent_count += 1
-
-            except Exception as e:
-                with self.conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        UPDATE sms_outbox
-                        SET status='FAILED', last_error=%s
-                        WHERE id=%s
-                        """,
-                        (str(e), outbox_id),
-                    )
-
-                if lead_id:
-                    store.append_event(
-                        business_id=business_id,
-                        lead_id=lead_id,
-                        event_type="SMS_FAILED",
-                        idempotency_key=f"sms_failed:{outbox_id}",
-                        payload={"purpose": purpose, "to": to_phone, "error": str(e)},
-                    )
-
-                self.conn.commit()
-
-        return sent_count
+        self.conn.commit()

@@ -376,13 +376,20 @@ def failures_ui(business_id: str, user: dict = Depends(get_current_user)) -> str
     IMPORTANT: this is intentionally NOT an f-string. We replace a placeholder
     to avoid brace-escaping bugs in HTML/CSS/JS templates.
     """
+    try:
+        biz_id = UUID(business_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="invalid business_id")
+    with get_conn() as conn:
+        _assert_biz_owner(conn, biz_id, user["sub"])
+
     html = r"""
 <!doctype html>
 <html>
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
-  <title>sms-enforcer &middot; Failures</title>
+  <title>CRM Platform &middot; Failures</title>
   <style>
     body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; margin: 24px; }
     .wrap { max-width: 1100px; margin: 0 auto; }

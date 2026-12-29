@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.auth import get_current_user
 from app.db.session import get_conn
+from app.domain.lead_states import STATE_SET_PREFIX
+from app.services.event_store import EventStore
 
 router = APIRouter(prefix="/crm", tags=["crm"])
 
@@ -458,7 +460,7 @@ def send_manual_sms(lead_id: str, body: ManualSMS, user: dict = Depends(get_curr
     if not body.body.strip():
         raise HTTPException(status_code=422, detail="body cannot be empty")
 
-    from app.services.messaging import MessagingService
+    from app.services.messaging import MessagingService, has_opted_out
     from app.services.outbox_sender import OutboxSender
 
     with get_conn() as conn:
@@ -474,9 +476,12 @@ def send_manual_sms(lead_id: str, body: ManualSMS, user: dict = Depends(get_curr
                 raise HTTPException(status_code=404, detail="lead not found")
             business_id, to_phone = row[0], row[1]
 
+        if has_opted_out(conn, business_id, to_phone):
+            raise HTTPException(status_code=409, detail="This person replied STOP, so they can't be texted")
+
         # Use client-supplied key for idempotent retries, otherwise generate a
         # fresh UUID so each deliberate send is treated as a distinct message.
-        idempotency_key = body.idempotency_key or f"manual:{lid}:{uuid4()}"
+        idempotency_key = f"manual:{lid}:{body.idempotency_key or uuid4()}"
         svc = MessagingService(conn)
         outbox_id = svc.queue_sms(
             business_id=business_id,
@@ -498,14 +503,13 @@ def send_manual_sms(lead_id: str, body: ManualSMS, user: dict = Depends(get_curr
     # Re-read final status from DB
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT status FROM sms_outbox WHERE id=%s", (outbox_id,))
-            row = cur.fetchone()
-    status = row[0] if row else "PENDING"
+            cur.execute("SELECT status, body FROM sms_outbox WHERE id=%s", (outbox_id,))
+            status, sent_body = cur.fetchone()
 
     return {
         "id": str(outbox_id),
         "direction": "outbound",
-        "body": body.body.strip(),
+        "body": sent_body,
         "purpose": "MANUAL",
         "status": status,
         "timestamp": now.isoformat(),
@@ -564,6 +568,14 @@ def advance_lead_state(lead_id: str, body: StateChange, user: dict = Depends(get
                 """,
                 (lid, business_id, new_state, now, new_state, now, new_state, now),
             )
+        # Lead state is rebuilt from events, so a change with no event would be undone.
+        EventStore(conn).append_event(
+            business_id=business_id,
+            lead_id=lid,
+            event_type=f"{STATE_SET_PREFIX}{new_state}",
+            idempotency_key=f"state_set:{lid}:{uuid4()}",
+            payload={},
+        )
         conn.commit()
 
     return {"lead_id": str(lid), "state": new_state}

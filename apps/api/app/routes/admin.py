@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
 from uuid import UUID
-from datetime import datetime, timezone
 
 from app.auth import get_current_user
 from app.db.session import get_conn
@@ -43,8 +42,6 @@ def mark_job_completed(lead_id: str, user: dict = Depends(get_current_user)):
         lid = UUID(lead_id)
     except Exception:
         raise HTTPException(status_code=400, detail="invalid lead_id")
-
-    now = datetime.now(timezone.utc)
 
     with get_conn() as conn:
         business_id = _assert_lead_owner(conn, lid, user["sub"])

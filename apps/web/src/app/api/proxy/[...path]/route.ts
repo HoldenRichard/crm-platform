@@ -4,9 +4,8 @@ import { NextRequest, NextResponse } from 'next/server'
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 async function proxyRequest(req: NextRequest, params: { path: string[] }) {
-  const { getAccessToken } = getKindeServerSession()
-  const tokenObj = await getAccessToken()
-  const token = typeof tokenObj === 'string' ? tokenObj : (tokenObj as { token?: string } | null)?.token
+  const { getAccessTokenRaw } = getKindeServerSession()
+  const token = await getAccessTokenRaw()
 
   const path = params.path.join('/')
   const search = req.nextUrl.search

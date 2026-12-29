@@ -1,5 +1,5 @@
 [project]
-name = "sms-enforcer"
+name = "crm-platform"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
@@ -17,5 +17,19 @@ dependencies = [
   "twilio>=9.0",
   "slowapi>=0.1.9",
 ]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+# Nothing to package: this only lets `pip install -e ".[dev]"` install the dependencies.
+[tool.setuptools]
+packages = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "apps/api"]
+
+[tool.ruff.lint]
+select = ["F"]
 
 [tool.uvicorn]

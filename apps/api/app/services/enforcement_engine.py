@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 import psycopg
 
 from app.domain.business_hours import within_business_hours
 from app.services.event_store import EventStore
-from app.services.messaging import MessagingService
+from app.services.messaging import MessagingService, has_opted_out
+from app.services.task_enforcer import TaskEnforcer
+
+# Follow-ups held overnight come due together. Keep them at least this far apart.
+FOLLOWUP_MIN_GAP = timedelta(hours=3)
 
 
 class EnforcementEngine:
@@ -60,7 +64,17 @@ class EnforcementEngine:
         if not lead:
             return
 
+        if lead["state"] in ("COMPLETED", "DONE"):
+            TaskEnforcer(self.conn).resolve_task(task_id, now, reason="JOB_COMPLETED")
+            return
+
         if lead["paused_until"] and now < lead["paused_until"]:
+            self._reschedule_task(task_id, lead["paused_until"])
+            return
+
+        last = self._last_followup_at(lead_id)
+        if last and now < last + FOLLOWUP_MIN_GAP:
+            self._reschedule_task(task_id, last + FOLLOWUP_MIN_GAP)
             return
 
         decision = within_business_hours(now, lead["timezone"])
@@ -214,6 +228,14 @@ class EnforcementEngine:
             return "Action: mark job complete and ensure review request goes out."
         return "Action: handle the obligation now."
 
+    def _last_followup_at(self, lead_id: UUID) -> datetime | None:
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT max(created_at) FROM sms_outbox WHERE lead_id=%s AND purpose LIKE 'FOLLOWUP_%%'",
+                (lead_id,),
+            )
+            return cur.fetchone()[0]
+
     def _reschedule_task(self, task_id: UUID, next_send_at_utc: datetime) -> None:
         with self.conn.cursor() as cur:
             cur.execute(
@@ -234,6 +256,12 @@ class EnforcementEngine:
         purpose: str,
         idempotency_suffix: str,
     ) -> None:
+        if has_opted_out(self.conn, business_id, to_phone):
+            TaskEnforcer(self.conn).resolve_task(
+                UUID(idempotency_suffix), datetime.now(timezone.utc), reason="UNSUBSCRIBED"
+            )
+            return
+
         store = EventStore(self.conn)
         m = MessagingService(self.conn)
 

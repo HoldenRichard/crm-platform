@@ -33,7 +33,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="sms-enforcer",
+    title="CRM Platform",
     version="0.1.0",
     lifespan=lifespan,
     # Disable OpenAPI docs in production if not needed

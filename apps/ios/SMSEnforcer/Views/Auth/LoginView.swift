@@ -27,7 +27,7 @@ struct LoginView: View {
                     }
 
                     VStack(spacing: 6) {
-                        Text("SMS Enforcer")
+                        Text("CRM Platform")
                             .font(.system(size: 28, weight: .bold))
                             .foregroundStyle(.textPrimary)
 

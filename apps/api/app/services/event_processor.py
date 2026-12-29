@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 import psycopg
@@ -52,7 +52,7 @@ class EventProcessor:
 
             # Generate obligations based on new events
             for e in new_events:
-                self.task_enforcer.on_event(business_id, lead_id, e["id"], e["event_type"], now)
+                self.task_enforcer.on_event(business_id, lead_id, e["id"], e["event_type"], e["payload"], now)
 
             self.conn.commit()
         finally:
@@ -69,7 +69,7 @@ class EventProcessor:
         with self.conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, event_type, payload
+                SELECT id, event_type, payload, created_at
                 FROM events
                 WHERE lead_id=%s AND id > %s
                 ORDER BY id ASC
@@ -77,7 +77,7 @@ class EventProcessor:
                 (lead_id, after_event_id),
             )
             rows = cur.fetchall()
-            return [{"id": int(r[0]), "event_type": r[1], "payload": r[2]} for r in rows]
+            return [{"id": int(r[0]), "event_type": r[1], "payload": r[2], "created_at": r[3]} for r in rows]
 
     def _upsert_projection(
         self,
@@ -91,6 +91,7 @@ class EventProcessor:
         acked_at = None
         completed_at = None
         review_sent_at = None
+        paused_until = None
         last_touch_at = now
 
         # Sticky flag: once unsubscribed, always unsubscribed
@@ -110,6 +111,9 @@ class EventProcessor:
             if et in ("ACK_SENT", "FOLLOWUP_SENT", "LEAD_REPLIED", "INBOUND_SMS_RECEIVED"):
                 last_touch_at = now
 
+            if et == "LEAD_REPLIED":
+                paused_until = e["created_at"] + timedelta(hours=e["payload"]["pause_hours"])
+
             if et == "LEAD_UNSUBSCRIBED":
                 unsubscribed = True
 
@@ -119,11 +123,11 @@ class EventProcessor:
                 INSERT INTO lead_projection
                   (lead_id, business_id, state, last_event_id,
                    acknowledged_at, completed_at, review_sent_at,
-                   last_touch_at, unsubscribed, updated_at)
+                   last_touch_at, paused_until, unsubscribed, updated_at)
                 VALUES
                   (%s, %s, %s, %s,
                    %s, %s, %s,
-                   %s, %s, now())
+                   %s, %s, %s, now())
                 ON CONFLICT (lead_id) DO UPDATE SET
                   state=EXCLUDED.state,
                   last_event_id=EXCLUDED.last_event_id,
@@ -131,6 +135,7 @@ class EventProcessor:
                   completed_at=COALESCE(lead_projection.completed_at, EXCLUDED.completed_at),
                   review_sent_at=COALESCE(lead_projection.review_sent_at, EXCLUDED.review_sent_at),
                   last_touch_at=EXCLUDED.last_touch_at,
+                  paused_until=GREATEST(lead_projection.paused_until, EXCLUDED.paused_until),
                   unsubscribed=(lead_projection.unsubscribed OR EXCLUDED.unsubscribed),
                   updated_at=now()
                 """,
@@ -143,6 +148,7 @@ class EventProcessor:
                     completed_at,
                     review_sent_at,
                     last_touch_at,
+                    paused_until,
                     unsubscribed,
                 ),
             )

@@ -5,9 +5,9 @@ const BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
 async function authHeaders(): Promise<Record<string, string>> {
   try {
-    const { getAccessToken } = getKindeServerSession()
-    const tokenObj = await getAccessToken()
-    const token = typeof tokenObj === 'string' ? tokenObj : (tokenObj as { token?: string } | null)?.token
+    // getAccessToken() returns the decoded claims. The API needs the signed token itself.
+    const { getAccessTokenRaw } = getKindeServerSession()
+    const token = await getAccessTokenRaw()
     if (token) return { Authorization: `Bearer ${token}` }
   } catch {
     // not in a request context

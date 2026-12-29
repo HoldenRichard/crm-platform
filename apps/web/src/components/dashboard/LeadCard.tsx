@@ -77,7 +77,9 @@ export function LeadCard({ lead }: Props) {
             {formatPhone(lead.phone)}
           </span>
           {lead.unsubscribed && (
-            <WifiOff className="w-3 h-3 text-[#E5484D] shrink-0 mt-0.5" title="Unsubscribed" />
+            <span title="Unsubscribed" className="shrink-0 mt-0.5">
+              <WifiOff className="w-3 h-3 text-[#E5484D]" />
+            </span>
           )}
         </div>
 

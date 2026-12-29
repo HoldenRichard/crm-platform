@@ -3,7 +3,7 @@ import './globals.css'
 import { Sidebar } from '@/components/nav/Sidebar'
 
 export const metadata: Metadata = {
-  title: 'sms-enforcer | CRM',
+  title: 'CRM Platform',
   description: 'Lead enforcement dashboard for home service businesses',
 }
 
